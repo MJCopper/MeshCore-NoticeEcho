@@ -60,6 +60,8 @@ with sync_playwright() as p:
    page.wait_for_function("['success','deferred'].some(state=>document.getElementById('database-status').textContent.includes('Last action: force-maintenance · '+state))")
    assert app.state.maintenance.last['backup_skipped']
    assert app.state.maintenance.last['status'] in ('success','deferred')
+   assert 'Last run used: history 90 days' in page.locator('#maintenance-progress').inner_text()
+   assert 'History metadata:' in page.locator('#maintenance-progress').inner_text()
    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
    page.screenshot(path=str(root/f'{theme}-{width}-settings.png'),full_page=True)
    results.append(dict(theme=theme,width=width,state='settings'))

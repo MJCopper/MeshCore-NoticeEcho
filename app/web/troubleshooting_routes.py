@@ -6,7 +6,7 @@ import json
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse, Response
+from fastapi.responses import PlainTextResponse, Response, JSONResponse
 from pydantic import BaseModel
 
 from ..diagnostic_logs import redact
@@ -129,8 +129,9 @@ async def bundle(request: Request):
 
 
 class DatabaseAction(BaseModel):
-    action: Literal['maintenance','force-maintenance','backup','check','deep-check'] = 'maintenance'
+    action: Literal['maintenance','force-maintenance','backup','check','deep-check','compact'] = 'maintenance'
     confirm_purge: bool = False
+    confirm_compact: bool = False
 
 
 class MaintenanceSettings(BaseModel):
@@ -159,8 +160,41 @@ async def database_status(request: Request):
     return await database_manager(request).status()
 
 
+@router.get('/database/progress')
+async def database_progress(request: Request):
+    if getattr(request.app.state,'compaction_pending',False):
+        from ..compaction import job_progress
+        return JSONResponse(job_progress(request.app.state.db.path),headers={'Cache-Control':'no-store'})
+    manager=getattr(request.app.state,'maintenance',None)
+    value=manager.progress() if manager else dict(running=False,status='idle',activity={})
+    return JSONResponse(value,headers={'Cache-Control':'no-store'})
+
+
+@router.get('/compaction')
+async def compaction_status(request: Request):
+    from ..compaction import status
+    return status(request.app.state.db.path)
+
+
 @router.post('/database/action')
 async def database_action(request: Request, body: DatabaseAction):
+    if getattr(request.app.state,'compaction_pending',False):
+        raise HTTPException(409,'Compaction already requested')
+    if body.action=='compact':
+        if not body.confirm_compact:
+            raise HTTPException(422,'Confirm backup, shutdown, offline compaction and restart')
+        manager=database_manager(request)
+        troubles=getattr(request.app.state,'troubleshooting',None)
+        if manager.running or (troubles and (troubles.lock.locked() or troubles.task and not troubles.task.done())):
+            raise HTTPException(409,'Wait for active maintenance or troubleshooting to finish')
+        from ..compaction import request as request_compaction
+        try:
+            job=request_compaction(request.app.state.db.path,manager.settings())
+        except (RuntimeError,OSError) as exc:
+            raise HTTPException(409,str(exc))
+        request.app.state.compaction_pending=True
+        manager.running=True  # Prevent the daily scheduler starting during shutdown.
+        return job
     if body.action=='force-maintenance' and not body.confirm_purge:
         raise HTTPException(422,'Confirm permanent retention cleanup without an initial backup')
     try:

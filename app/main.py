@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+import os
 from pathlib import Path
 from contextlib import asynccontextmanager
 
@@ -46,6 +47,16 @@ async def _delivery_bookkeeping(db):
         except Exception:
             logger.warning('Delivery bookkeeping waiting for database recovery', exc_info=True)
         await asyncio.sleep(5)
+
+
+async def _compaction_shutdown(app):
+    while True:
+        server=getattr(app.state,'server',None)
+        if server is not None and getattr(app.state,'compaction_pending',False):
+            await asyncio.sleep(1)  # Complete the initiating HTTP response first.
+            server.should_exit=True
+            return
+        await asyncio.sleep(.2)
 
 
 @asynccontextmanager
@@ -91,6 +102,7 @@ async def lifespan(app: FastAPI):
 
     tx.start()
     bookkeeping_task = asyncio.create_task(_delivery_bookkeeping(db))
+    compaction_task = asyncio.create_task(_compaction_shutdown(app))
     startup_task = asyncio.create_task(_startup_radio(tx))
     app.state.startup_task = startup_task
     poller.start()
@@ -104,6 +116,11 @@ async def lifespan(app: FastAPI):
         liveness.stop()          # first: never force-exit during a clean shutdown
         beat_task.cancel()
         bookkeeping_task.cancel()
+        compaction_task.cancel()
+        try:
+            await compaction_task
+        except asyncio.CancelledError:
+            pass
         try:
             await bookkeeping_task
         except asyncio.CancelledError:
@@ -115,13 +132,30 @@ async def lifespan(app: FastAPI):
         await traffic_poller.stop()
         await rfs_poller.stop()
         await poller.stop()
+        compacting=getattr(app.state,'compaction_pending',False)
+        drained=True
+        if compacting:
+            deadline=time.monotonic()+120
+            while tx.queue_depth or tx._active_notice is not None:
+                if time.monotonic()>=deadline:
+                    drained=False;break
+                await asyncio.sleep(.1)
         await tx.stop()
         db.close()
         process_logs.close()
+        if compacting:
+            from .compaction import paths,write
+            write(paths(cfg.db_path)['closed'],dict(token=os.environ.get('NOTICE_ECHO_SUPERVISOR_TOKEN'),ready=drained))
 
 
 def create_app() -> FastAPI:
     app = FastAPI(title="Meshcore NoticeEcho", lifespan=lifespan)
+    from fastapi.responses import JSONResponse
+    @app.middleware('http')
+    async def compaction_gate(request,call_next):
+        if getattr(request.app.state,'compaction_pending',False) and request.url.path not in ('/healthz','/troubleshoot/compaction','/troubleshoot/database/progress'):
+            return JSONResponse({'detail':'Database compaction requested; NoticeEcho is restarting'},status_code=503)
+        return await call_next(request)
     from .web.geography_routes import router as geography_router
     from .web.notice_routes import router as notice_router
     app.include_router(notice_router)
@@ -147,7 +181,12 @@ def main() -> None:
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
     cfg = load_bootstrap()
-    uvicorn.run(app, host=cfg.http_host, port=cfg.http_port, log_config=None)
+    if '--serve' not in sys.argv and cfg.db_path!=':memory:':
+        from .compaction import supervise
+        raise SystemExit(supervise(cfg.db_path,host=cfg.http_host,port=cfg.http_port))
+    server=uvicorn.Server(uvicorn.Config(app,host=cfg.http_host,port=cfg.http_port,log_config=None))
+    app.state.server=server
+    server.run()
 
 
 if __name__ == "__main__":

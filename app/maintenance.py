@@ -50,6 +50,10 @@ def stamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def activity(db, stage, **details):
+    db.maintenance_activity=dict(stage=stage,updated_at=stamp(),**details)
+
+
 @contextmanager
 def connection(db, *, write=False, operation='maintenance read', budget=None):
     gate = db._lock if write or db.path == ':memory:' else nullcontext()
@@ -146,8 +150,10 @@ def backup(db, keep, *, seconds=None, days=30):
     source = Path(db.path).resolve()
     directory = source.parent / (source.name+".backups")
     directory.mkdir(mode=0o700, exist_ok=True)
+    activity(db,'pruning backups')
     # Release excess snapshots before checking whether a replacement will fit.
     prune_backups(db,directory,keep,days)
+    activity(db,'checking backup space')
     info = storage(db, detailed=False)
     reserve = max(BACKUP_RESERVE_BYTES, info['wal_bytes'])
     required = info['logical_bytes'] + reserve
@@ -162,8 +168,9 @@ def backup(db, keep, *, seconds=None, days=30):
     def progress(status, remaining, total):
         nonlocal last_space_check
         now = time.monotonic()
-        db.maintenance_activity = dict(stage='backup', remaining_pages=remaining, total_pages=total,
-                                       elapsed_seconds=round(time.monotonic()-started, 3), budget_seconds=allowance)
+        activity(db,'backup',remaining_pages=remaining,total_pages=total,
+                 elapsed_seconds=round(time.monotonic()-started,3),budget_seconds=allowance,
+                 copied_pages=max(0,total-remaining),percent=round(100*(total-remaining)/total,1) if total else None)
         if time.monotonic()-started >= allowance:
             raise TimeoutError(f'Database backup exceeded its {allowance:g}-second time budget; increase Backup time limit or check storage performance')
         if last_space_check is None or now-last_space_check >= 1 or remaining == 0:
@@ -176,6 +183,7 @@ def backup(db, keep, *, seconds=None, days=30):
         with connection(db) as src, closing(sqlite3.connect(temporary)) as dest:
             src.backup(dest, pages=256, sleep=0.01, progress=progress)
         temporary.chmod(0o600)
+        activity(db,'verifying backup')
         check = verify(temporary)
         temporary.replace(target)
         prune_backups(db,directory,keep,days,protected=target)
@@ -227,88 +235,153 @@ def clean(db, settings):
         'events': ('ts<?', (cutoff(settings['maintenance_event_days']),)),
         'errors': ('ts<?', (cutoff(settings['maintenance_error_days']),)),
     }
-    deleted = {}
+    deleted = {table:0 for table in queries}
+    scanned = {table:0 for table in queries}
+    batches = {table:0 for table in queries}
     started = time.monotonic()
-    cursors = dict(getattr(db, 'get_setting', lambda key, default: default)('maintenance_scan_cursors', {}))
+    saved = getattr(db, 'get_setting', lambda key, default: default)
+    cursors = dict(saved('maintenance_scan_cursors', {}))
+    policy={key:settings[key] for key in ('maintenance_history_days','maintenance_log_days',
+                                         'maintenance_event_days','maintenance_error_days','maintenance_stale_days')}
+    if saved('maintenance_retention_policy',None)!=policy:
+        cursors={}  # A new shorter cutoff must revisit previously skipped IDs.
+    sizes = dict(saved('maintenance_batch_sizes', {}))
+    order = list(queries)
+    first = saved('maintenance_next_table', 'service_history')
+    offset = order.index(first) if first in order else 0
+    waiting = order[offset:]+order[:offset]
     deferred = []
-    db.maintenance_activity = dict(stage='cleanup', deferred=deferred)
-    # Scan bounded rowid ranges and resume next run, including past protected rows.
-    for table,(where,args) in queries.items():
-        deleted[table] = 0
-        for _ in range(BATCHES):
-            if time.monotonic()-started >= CLEAN_SECONDS:
-                deferred.append(dict(table=table, reason='Run time budget reached'))
-                break
-            batch_started = time.monotonic()
-            db.maintenance_activity = dict(stage='cleanup', table=table, deferred=list(deferred),
-                                           started_at=time.time())
-            try:
-                with connection(db, budget=QUERY_SECONDS) as conn:
-                    scan_where, scan_args = scans[table]
-                    candidates = [r[0] for r in conn.execute(f'SELECT rowid FROM {table} WHERE rowid>? AND ({scan_where}) ORDER BY rowid LIMIT ?',
-                                                             (cursors.get(table, 0), *scan_args, BATCH_SIZE))]
-                if not candidates:
-                    cursors[table] = 0
-                    break
-                with connection(db, write=True, operation='cleanup '+table, budget=QUERY_SECONDS) as conn:
-                    marks = ','.join('?' for _ in candidates)
-                    count = conn.execute(f'DELETE FROM {table} WHERE rowid IN ({marks}) AND ({where})', (*candidates, *args)).rowcount
-                cursors[table] = candidates[-1]
-            except sqlite3.OperationalError as exc:
-                if not locked(exc) and getattr(exc, 'sqlite_errorcode', 0) != sqlite3.SQLITE_INTERRUPT:
-                    raise
-                deferred.append(dict(table=table, reason='Busy' if locked(exc) else 'Query time budget reached',
-                                     code=getattr(exc, 'sqlite_errorname', None)))
-                logger.warning('Cleanup deferred: %s', deferred[-1])
-                break
-            deleted[table] += count
-            db.maintenance_activity.update(batch_seconds=round(time.monotonic()-batch_started, 4))
-            if len(candidates) < BATCH_SIZE:
-                cursors[table] = 0
-                break
-            time.sleep(0.005)
-        else:
-            deferred.append(dict(table=table, reason='Batch limit reached; scan will resume'))
-    db.maintenance_activity = dict(stage='cleanup finished', deferred=deferred, cursors=cursors,
-                                   elapsed_seconds=round(time.monotonic()-started, 3))
-    if hasattr(db, 'set_setting'):
+    # One committed batch per turn prevents an early table monopolising the
+    # run. Save the next waiting table as well as each table's row cursor.
+    while waiting:
+        if time.monotonic()-started >= CLEAN_SECONDS:
+            deferred.extend(dict(table=t,reason='Run time budget reached; scan will resume') for t in waiting)
+            break
+        table = waiting.pop(0)
+        where,args = queries[table]
+        batch_size = max(1,min(BATCH_SIZE,int(sizes.get(table,BATCH_SIZE))))
+        batch_started = time.monotonic()
+        activity(db,'cleanup',table=table,deferred=list(deferred),scanned=dict(scanned),
+                 deleted=dict(deleted),batches=dict(batches),batch_size=batch_size,phase='scanning',
+                 elapsed_seconds=round(time.monotonic()-started,3))
         try:
-            db.set_setting('maintenance_scan_cursors', cursors)
+            with connection(db,budget=QUERY_SECONDS) as conn:
+                scan_where,scan_args = scans[table]
+                candidates = [r[0] for r in conn.execute(f'SELECT rowid FROM {table} WHERE rowid>? AND ({scan_where}) ORDER BY rowid LIMIT ?',
+                                                        (cursors.get(table,0),*scan_args,batch_size))]
+            if not candidates:
+                cursors[table] = 0
+                continue
+            with connection(db,write=True,operation='cleanup '+table,budget=QUERY_SECONDS) as conn:
+                activity(db,'cleanup',table=table,deferred=list(deferred),scanned=dict(scanned),
+                         deleted=dict(deleted),batches=dict(batches),batch_size=batch_size,phase='deleting')
+                marks = ','.join('?' for _ in candidates)
+                count = conn.execute(f'DELETE FROM {table} WHERE rowid IN ({marks}) AND ({where})',(*candidates,*args)).rowcount
+            cursors[table] = candidates[-1]
+        except sqlite3.OperationalError as exc:
+            interrupted = getattr(exc,'sqlite_errorcode',0)==sqlite3.SQLITE_INTERRUPT
+            if not locked(exc) and not interrupted:
+                raise
+            if interrupted and batch_size>1:
+                sizes[table] = max(1,batch_size//2)
+                activity(db,'cleanup',table=table,phase='retrying smaller batch',batch_size=sizes[table],
+                         scanned=dict(scanned),deleted=dict(deleted),deferred=list(deferred))
+                waiting.insert(0,table)
+                continue
+            deferred.append(dict(table=table,reason='Busy' if locked(exc) else 'Query time budget reached',
+                                 code=getattr(exc,'sqlite_errorname',None)))
+            logger.warning('Cleanup deferred: %s',deferred[-1])
+            continue
+        deleted[table] += count
+        if count and table=='bom_scope_events':
+            # Removing old scope provenance can release history rows already
+            # inspected in an earlier turn of this same run.
+            cursors['service_history']=0
+            if 'service_history' not in waiting and batches['service_history']<BATCHES:
+                waiting.append('service_history')
+        if count and table=='service_history':
+            # Earlier log turns may have retained attempts linked to history
+            # that has only now expired.
+            cursors['transmit_log']=0
+            if 'transmit_log' not in waiting and batches['transmit_log']<BATCHES:
+                waiting.append('transmit_log')
+        scanned[table] += len(candidates)
+        batches[table] += 1
+        db.maintenance_totals=dict(getattr(db,'maintenance_totals',{}),scanned=dict(scanned),
+                                   deleted=dict(deleted),batches=dict(batches))
+        activity(db,'cleanup',table=table,phase='batch committed',batch_size=batch_size,
+                 scanned=dict(scanned),deleted=dict(deleted),batches=dict(batches),deferred=list(deferred))
+        elapsed = time.monotonic()-batch_started
+        if elapsed<QUERY_SECONDS/4:
+            sizes[table] = min(BATCH_SIZE,batch_size*2)
+        if len(candidates)<batch_size:
+            cursors[table] = 0
+        elif batches[table]>=BATCHES:
+            deferred.append(dict(table=table,reason='Batch limit reached; scan will resume'))
+        else:
+            waiting.append(table)
+        time.sleep(.005)
+    next_table = waiting[0] if waiting else deferred[0]['table'] if deferred else 'service_history'
+    db.maintenance_activity = dict(stage='cleanup finished',deferred=deferred,cursors=cursors,
+                                   scanned=scanned,batches=batches,next_table=next_table,
+                                   elapsed_seconds=round(time.monotonic()-started,3))
+    if hasattr(db,'set_setting'):
+        try:
+            db.set_setting('maintenance_scan_cursors',cursors)
+            db.set_setting('maintenance_next_table',next_table)
+            db.set_setting('maintenance_batch_sizes',sizes)
+            db.set_setting('maintenance_retention_policy',policy)
         except sqlite3.Error as exc:
             if not locked(exc):
                 raise
-            deferred.append(dict(table='settings', reason='Busy; scan cursor not saved'))
+            deferred.append(dict(table='settings',reason='Busy; scan progress not fully saved'))
+
     return deleted
 
 
 def normalise_history(db):
     """Resume lossless metadata reduction only after the maintenance backup."""
     cursor = db.get_setting('maintenance_metadata_cursor', 0)
+    size=max(1,min(BATCH_SIZE,int(db.get_setting('maintenance_metadata_batch_size',BATCH_SIZE))))
     started = time.monotonic(); changed = 0; saved_bytes = 0
     while time.monotonic()-started < 5:
-        with connection(db, write=True, operation='share history catalogues', budget=QUERY_SECONDS) as conn:
-            rows = conn.execute('SELECT id,metadata FROM service_history WHERE id>? ORDER BY id LIMIT ?',
-                                (cursor, BATCH_SIZE)).fetchall()
-            for identity, text in rows:
-                try:
-                    value = json.loads(text or '{}')
-                except (ValueError, TypeError):
-                    continue
-                if not isinstance(value, dict):
-                    continue
-                reduced = history_metadata.compact(conn, value)
-                if reduced is not value:
-                    encoded = json.dumps(reduced)
-                    conn.execute('UPDATE service_history SET metadata=? WHERE id=?', (encoded, identity))
-                    changed += 1; saved_bytes += len(text.encode())-len(encoded.encode())
-            if rows:
-                cursor = rows[-1][0]
-                conn.execute("INSERT INTO settings(key,value) VALUES ('maintenance_metadata_cursor',?) "
-                             'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (json.dumps(cursor),))
-        if len(rows)<BATCH_SIZE:
-            return dict(changed=changed,saved_bytes=saved_bytes,cursor=cursor,deferred=False)
+        batch_changed=0;batch_bytes=0
+        activity(db,'reducing history metadata',cursor=cursor,batch_size=size,changed=changed,saved_bytes=saved_bytes)
+        try:
+            with connection(db, write=True, operation='share history catalogues', budget=QUERY_SECONDS) as conn:
+                rows = conn.execute('SELECT id,metadata FROM service_history WHERE id>? ORDER BY id LIMIT ?',
+                                    (cursor,size)).fetchall()
+                for identity, text in rows:
+                    try:
+                        value = json.loads(text or '{}')
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(value, dict):
+                        continue
+                    reduced = history_metadata.compact(conn, value)
+                    if reduced is not value:
+                        encoded = json.dumps(reduced)
+                        conn.execute('UPDATE service_history SET metadata=? WHERE id=?', (encoded, identity))
+                        batch_changed += 1; batch_bytes += len(text.encode())-len(encoded.encode())
+                if rows:
+                    conn.execute("INSERT INTO settings(key,value) VALUES ('maintenance_metadata_cursor',?) "
+                                 'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (json.dumps(rows[-1][0]),))
+        except sqlite3.OperationalError as exc:
+            if getattr(exc,'sqlite_errorcode',0)==sqlite3.SQLITE_INTERRUPT and size>1:
+                size=max(1,size//2)
+                db.set_setting('maintenance_metadata_batch_size',size)
+                continue
+            raise
+        changed+=batch_changed;saved_bytes+=batch_bytes
+        if rows:cursor=rows[-1][0]
+        db.maintenance_totals=dict(getattr(db,'maintenance_totals',{}),metadata=dict(changed=changed,saved_bytes=saved_bytes))
+        activity(db,'reducing history metadata',cursor=cursor,batch_size=size,changed=changed,saved_bytes=saved_bytes,
+                 elapsed_seconds=round(time.monotonic()-started,3))
+        if len(rows)<size:
+            return dict(changed=changed,saved_bytes=saved_bytes,cursor=cursor,deferred=False,batch_size=size)
         time.sleep(.005)
-    return dict(changed=changed,saved_bytes=saved_bytes,cursor=cursor,deferred=True)
+    return dict(changed=changed,saved_bytes=saved_bytes,cursor=cursor,deferred=True,batch_size=size)
+
 
 
 class Maintenance:
@@ -380,6 +453,8 @@ class Maintenance:
             raise RuntimeError("Application is shutting down")
         self.running = True
         self.last = {"action": action, "status": "running", "started": stamp()}
+        self.db.maintenance_totals={}
+        activity(self.db,'starting',action=action)
         self.task = asyncio.create_task(self._run(action))
         return self.last.copy()
 
@@ -416,6 +491,7 @@ class Maintenance:
         if action=="maintenance":
             self.last_run=result
         try:
+            activity(self.db,'recording maintenance result')
             await self._thread(self._record,result)
         except Exception as exc:
             result.update(status="failed",error=result.get("error","")+"; unable to persist maintenance result: "+str(exc))
@@ -424,12 +500,31 @@ class Maintenance:
         finally:
             self.running=False
 
+    def progress(self):
+        """No SQLite, settings reads or database mutex: available during slow SQL."""
+        last=dict(self.last)
+        try:
+            end=datetime.fromisoformat(last['finished']) if not self.running and last.get('finished') else datetime.now(timezone.utc)
+            elapsed=(end-datetime.fromisoformat(last['started'])).total_seconds()
+        except (KeyError,ValueError,TypeError):
+            elapsed=0
+        totals=dict(getattr(self.db,'maintenance_totals',{}))
+        result=dict(deleted=totals.get('deleted',{}),cleanup={'scanned':totals.get('scanned',{})},
+                    metadata=totals.get('metadata',{}))
+        result.update({key:last[key] for key in ('deleted','metadata','cleanup') if key in last})
+        return dict(running=self.running,action=last.get('action'),status=last.get('status','idle'),
+                    elapsed_seconds=max(0,round(elapsed,1)),activity=dict(getattr(self.db,'maintenance_activity',{})),
+                    updated_at=stamp(),error=last.get('error'),
+                    result=result)
+
     def _work(self, action):
         settings = self.settings()
         output = {"settings_used":settings}
+        activity(self.db,'reading maintenance settings')
         if action == 'force-maintenance':
             directory=Path(self.db.path).resolve().parent / (Path(self.db.path).name+'.backups')
             if self.db.path != ':memory:' and directory.is_dir():
+                activity(self.db,'pruning backups')
                 prune_backups(self.db,directory,settings['maintenance_backup_keep'],settings['maintenance_backup_days'])
             output['backup_skipped'] = True
         if action in ("maintenance","backup"):
@@ -438,6 +533,7 @@ class Maintenance:
             self.db.set_setting("maintenance_last_backup",self.last_backup)
             output["backup"] = self.last_backup
         if action in ("maintenance","force-maintenance","check","deep-check"):
+            activity(self.db,'full integrity check' if action=='deep-check' else 'quick integrity check')
             if self.db.path == ":memory:":
                 with connection(self.db) as conn:
                     checks=[r[0] for r in conn.execute("PRAGMA integrity_check" if action=="deep-check" else "PRAGMA quick_check")]
@@ -457,17 +553,17 @@ class Maintenance:
             except sqlite3.OperationalError as exc:
                 if not locked(exc) and getattr(exc, 'sqlite_errorcode', 0)!=sqlite3.SQLITE_INTERRUPT:
                     raise
-                output['metadata'] = dict(deferred=True,reason='Database busy; metadata sharing will resume')
+                output['metadata'] = dict(deferred=True,reason=('Database busy' if locked(exc) else 'Query time budget reached')+'; metadata sharing will resume')
             if action == 'maintenance':
                 output["deleted"]=clean(self.db,settings)
                 output['cleanup'] = dict(getattr(self.db, 'maintenance_activity', {}))
-            self.db.maintenance_activity = dict(stage='checkpoint and optimize')
+            activity(self.db,'checkpoint and optimize')
             with connection(self.db, write=True, operation='checkpoint and optimize', budget=QUERY_SECONDS) as conn:
                 output["checkpoint"]=list(conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
                 conn.execute("PRAGMA optimize")
-        self.db.maintenance_activity = dict(stage='storage')
+        activity(self.db,'counting storage and protected history')
         output["storage"]=self._storage(refresh=True)
-        self.db.maintenance_activity = dict(stage='idle')
+        activity(self.db,'idle')
         return output
 
     async def close(self):
