@@ -13,7 +13,7 @@ UV_CACHE_DIR=/tmp/noticeecho-uv-cache uv run --no-project --with-requirements re
 ## Behaviour
 
 - Backups default to a configurable 600-second copy allowance (60–3600 seconds).
-- Snapshots older than 30 days are removed after a new verified snapshot is published. The existing snapshot-count cap also applies. Failed copy/verification does not remove the last known-good backup. Filename creation dates prevent copies of old snapshots from resetting their age; expired temporary artifacts are also cleaned up.
+- Expired/excess snapshots are pruned before backup space checks, protecting the recorded last verified snapshot, and again after a new verified snapshot is published. The protected snapshot occupies one count slot. Failed copy/verification does not remove that known-good backup; upfront deletions remain in effect. Filename creation dates prevent copies of old snapshots from resetting their age; expired temporary artifacts are also cleaned up.
 - Backup preflight reads storage sizes without recounting history. Detailed settings-page statistics share a 60-second cache across concurrent callers and refresh after maintenance actions.
 - New History records reference complete shared catalogue definitions. Existing records are converted only after a verified maintenance backup, in short transactions of up to 50 records with a five-second allowance and durable resume cursor. History queries reconstruct the original definitions. Message text, decisions, classifications, references, delivery parts/outcomes and IDs are preserved.
 - Existing history retention settings are preserved. A 30-day backup limit does not automatically change history retention to 30 days.
@@ -69,3 +69,9 @@ The affected installation subsequently reported an 862,343,168-byte database and
 Regression tests exercise the reported capacity, a larger-WAL reserve, insufficient preflight space and a free-space drop during copying. This change does not bypass backup verification, change retention or perform a purge on the affected installation.
 
 Follow-up validation: **all 1,347 tests passed** (exit code 0), using locally cached test dependencies after package-index access stalled. Log: `/tmp/noticeecho-backup-space-cached-suite.log`. Changed Python syntax and `git diff --check` also passed.
+
+## Follow-up: upfront backup retention
+
+Backup retention now runs before space preflight, so an installation with 30 snapshots and a limit of seven releases excess files before attempting a replacement. The recorded verified snapshot is protected (even if older than the newest set); absent that record, the newest verifiable snapshot is protected. No snapshot files are removed upfront if none can be verified. Expired partial artifacts are cleaned upfront. A second retention pass after publication keeps the final snapshot count within the limit. Tests cover 30-to-seven pruning before the free-space check, preservation of an older recorded verified backup and copy/verification failures.
+
+Validation: **1,349 tests passed** in 56.34 seconds using cached dependencies (dependency deprecation warnings were emitted). Log: `/tmp/noticeecho-upfront-backups-tests.log`. `git diff --check` passed. No backups or database records on the affected installation were changed during implementation.

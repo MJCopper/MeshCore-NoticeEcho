@@ -113,12 +113,41 @@ def backup_created(path):
         return path.stat().st_mtime
 
 
+def prune_backups(db, directory, keep, days, protected=None):
+    files = sorted((p for p in directory.glob('noticeecho-*.db') if p.is_file() and not p.is_symlink()),
+                   key=lambda p:(backup_created(p),p.stat().st_mtime_ns,p.name), reverse=True)
+    if protected is None:
+        saved = getattr(db,'get_setting',lambda key,default:default)('maintenance_last_backup',{})
+        recorded = Path(saved.get('path','')).resolve()
+        protected = next((p for p in files if p.resolve()==recorded),None)
+        if protected is None:
+            for path in files:
+                try:
+                    verify(path)
+                except (OSError,sqlite3.Error,RuntimeError):
+                    continue
+                protected = path
+                break
+    cutoff = (datetime.now(timezone.utc)-timedelta(days=days)).timestamp()
+    if protected is not None:
+        retained = [protected] + [p for p in files if p!=protected and backup_created(p)>=cutoff]
+        retained = set(retained[:max(1,keep)])
+        for path in files:
+            if path not in retained:
+                path.unlink()
+    for path in directory.glob('noticeecho-*.partial*'):
+        if path.is_file() and not path.is_symlink() and path.suffix in ('.partial','.partial-wal','.partial-shm') and backup_created(path)<cutoff:
+            path.unlink(missing_ok=True)
+
+
 def backup(db, keep, *, seconds=None, days=30):
     if db.path == ":memory:":
         return {"status": "unavailable", "reason": "In-memory database"}
     source = Path(db.path).resolve()
     directory = source.parent / (source.name+".backups")
     directory.mkdir(mode=0o700, exist_ok=True)
+    # Release excess snapshots before checking whether a replacement will fit.
+    prune_backups(db,directory,keep,days)
     info = storage(db, detailed=False)
     reserve = max(BACKUP_RESERVE_BYTES, info['wal_bytes'])
     required = info['logical_bytes'] + reserve
@@ -149,15 +178,7 @@ def backup(db, keep, *, seconds=None, days=30):
         temporary.chmod(0o600)
         check = verify(temporary)
         temporary.replace(target)
-        # Rotate only after the new snapshot has been verified and published.
-        previous = [target] + sorted((p for p in directory.glob("noticeecho-*.db") if p != target), key=lambda p: (backup_created(p),p.stat().st_mtime_ns,p.name), reverse=True)
-        cutoff = (datetime.now(timezone.utc)-timedelta(days=days)).timestamp()
-        for index, old in enumerate(previous):
-            if old != target and (index >= max(1,keep) or backup_created(old) < cutoff):
-                old.unlink()
-        for old in directory.glob('noticeecho-*.partial*'):
-            if old != temporary and old.suffix in ('.partial','.partial-wal','.partial-shm') and backup_created(old) < cutoff:
-                old.unlink(missing_ok=True)
+        prune_backups(db,directory,keep,days,protected=target)
         return {"status": "verified", "path": str(target), "bytes": target.stat().st_size, "check": check}
     finally:
         temporary.unlink(missing_ok=True)

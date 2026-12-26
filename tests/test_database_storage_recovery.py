@@ -130,7 +130,7 @@ def test_backup_age_uses_creation_date_and_retains_last_good_on_failure(db):
     orphan=old.with_name('noticeecho-20200101T000000Z-orphan.partial-shm');orphan.write_bytes(b'old')
     with patch('app.maintenance.verify',side_effect=RuntimeError('verification failed')):
         with pytest.raises(RuntimeError):maintenance.backup(db,100,days=30)
-    assert old.exists() and orphan.exists()
+    assert old.exists() and not orphan.exists()
     good=maintenance.backup(db,100,days=30)
     assert not old.exists() and not orphan.exists() and Path(good['path']).exists()
 
@@ -146,6 +146,33 @@ def test_age_and_count_limits_are_both_applied(db):
     assert paths[0].exists() and paths[1].exists() and not paths[2].exists()
     maintenance.backup(db,1,days=30)
     assert len(list(directory.glob('*.db')))==1
+
+
+def test_excess_backups_are_removed_before_space_preflight(db):
+    import shutil
+    good=Path(maintenance.backup(db,100)['path']);directory=good.parent
+    paths=[]
+    for age in range(1,31):
+        date=(datetime.now(timezone.utc)-timedelta(days=age)).strftime('%Y%m%dT%H%M%SZ')
+        path=directory/f'noticeecho-{date}-fixture.db';shutil.copyfile(good,path);paths.append(path)
+    good.unlink()
+    def preflight(*args,**kwargs):
+        assert set(directory.glob('*.db'))==set(paths[:7])
+        return dict(logical_bytes=1000,wal_bytes=0,free_disk_bytes=0)
+    with patch('app.maintenance.storage',side_effect=preflight):
+        with pytest.raises(RuntimeError,match='Insufficient disk'):maintenance.backup(db,7)
+    assert len(list(directory.glob('*.db')))==7
+
+
+def test_upfront_pruning_protects_recorded_verified_backup_outside_newest_set(db):
+    import shutil
+    good=Path(maintenance.backup(db,100)['path']);directory=good.parent
+    old=directory/'noticeecho-20200101T000000Z-verified.db';good.rename(old)
+    db.set_setting('maintenance_last_backup',{'path':str(old),'status':'verified'})
+    for i in range(10):shutil.copyfile(old,directory/f'noticeecho-20261226T0000{i:02d}Z-new.db')
+    with patch('app.maintenance.storage',return_value=dict(logical_bytes=1000,wal_bytes=0,free_disk_bytes=0)):
+        with pytest.raises(RuntimeError,match='Insufficient disk'):maintenance.backup(db,7)
+    assert old.exists() and len(list(directory.glob('*.db')))==7
 
 
 def test_configured_backup_budget_allows_copy_longer_than_sixty_seconds(db,monkeypatch):

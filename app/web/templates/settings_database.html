@@ -18,7 +18,7 @@
   <button class="secondary database-action" onclick="runDatabaseAction('backup')">Create verified backup</button>
   <button class="secondary database-action" onclick="runDatabaseAction('check')">Quick health check</button>
   <button class="secondary database-action" onclick="runDatabaseAction('deep-check')">Full integrity check</button>
-  <p class="hint">Backups are stored beside the database in its .backups directory and contain full settings and history. Age and count limits apply after a new backup is verified. Storage counts refresh at most once per minute. Copy verified backups to separate storage for protection against device failure. Compaction is an offline operation; see the database maintenance documentation.</p>
+  <p class="hint">Backups are stored beside the database in its .backups directory and contain full settings and history. Backup age and count limits apply before copying, while preserving the last verified snapshot, and again after successful verification. Storage counts refresh at most once per minute. Copy verified backups to separate storage for protection against device failure. Compaction is an offline operation; see the database maintenance documentation.</p>
   <div id="database-action-result" aria-live="polite"></div>
 </div>
 <script>
