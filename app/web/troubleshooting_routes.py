@@ -140,6 +140,8 @@ class MaintenanceSettings(BaseModel):
     maintenance_error_days: int = 30
     maintenance_stale_days: int = 30
     maintenance_backup_keep: int = 7
+    maintenance_backup_days: int = 30
+    maintenance_backup_seconds: int = 600
 
     model_config = {"extra": "forbid"}
 
@@ -168,8 +170,10 @@ async def database_action(request: Request, body: DatabaseAction):
 async def database_settings(request: Request, body: MaintenanceSettings):
     values=body.model_dump()
     for key,value in values.items():
-        if key != 'maintenance_enabled' and not 1 <= value <= (100 if key=='maintenance_backup_keep' else 3650):
-            raise HTTPException(422,'Retention must be 1–3650 days; backup count must be 1–100')
+        minimum = 60 if key=='maintenance_backup_seconds' else 1
+        maximum = 3600 if key=='maintenance_backup_seconds' else 100 if key=='maintenance_backup_keep' else 3650
+        if key != 'maintenance_enabled' and not minimum <= value <= maximum:
+            raise HTTPException(422,'Retention must be 1–3650 days; backup count 1–100; backup time limit 60–3600 seconds')
     db=request.app.state.db
     with db.transaction("database_settings"):
         try:

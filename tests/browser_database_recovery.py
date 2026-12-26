@@ -43,6 +43,16 @@ with sync_playwright() as p:
   db.set_setting('appearance',theme)
   for width in (390,1440):
    page.set_viewport_size({'width':width,'height':1000})
+   page.goto('http://noticeecho.test/settings/database',wait_until='networkidle')
+   page.wait_for_function("document.getElementById('database-status').textContent.includes('Table counts:')")
+   page.get_by_label('Backup retention (days)',exact=True).fill('30')
+   page.get_by_label('Backup time limit (seconds)',exact=True).fill('900')
+   page.get_by_role('button',name='Save maintenance settings',exact=True).click()
+   page.wait_for_function("document.getElementById('database-action-result').textContent==='Maintenance settings saved'")
+   assert db.get_setting('maintenance_backup_days')==30 and db.get_setting('maintenance_backup_seconds')==900
+   assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
+   page.screenshot(path=str(root/f'{theme}-{width}-settings.png'),full_page=True)
+   results.append(dict(theme=theme,width=width,state='settings'))
    page.goto('http://noticeecho.test/troubleshoot',wait_until='networkidle')
    page.wait_for_function("document.getElementById('database-runtime').textContent.includes('waiting')")
    panel=page.locator('#database-runtime');panel.locator('..').locator('summary').click()

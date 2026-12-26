@@ -8,9 +8,9 @@
   <div id="database-status" style="white-space:pre-wrap" aria-live="polite">Loading database status…</div>
   <form id="database-settings" onsubmit="saveDatabaseSettings(event)">
     <label class="chk"><input type="checkbox" name="maintenance_enabled" {% if s.get('maintenance_enabled', True) %}checked{% endif %}> Enable daily maintenance and backups</label>
-    {% for key,label,default in [('maintenance_history_days','History retention (days)',90),('maintenance_log_days','Transmission log retention (days)',90),('maintenance_event_days','Event retention (days)',30),('maintenance_error_days','Error retention (days)',30),('maintenance_stale_days','Stale notice grace period (days)',30),('maintenance_backup_keep','Verified backups to keep',7)] %}
+    {% for key,label,default in [('maintenance_history_days','History retention (days)',90),('maintenance_log_days','Transmission log retention (days)',90),('maintenance_event_days','Event retention (days)',30),('maintenance_error_days','Error retention (days)',30),('maintenance_stale_days','Stale notice grace period (days)',30),('maintenance_backup_keep','Maximum verified backups',7),('maintenance_backup_days','Backup retention (days)',30),('maintenance_backup_seconds','Backup time limit (seconds)',600)] %}
     <label for="{{ key }}">{{ label }}</label>
-    <input id="{{ key }}" type="number" name="{{ key }}" min="1" max="{{ 100 if key == 'maintenance_backup_keep' else 3650 }}" value="{{ s.get(key,default) }}" required>
+    <input id="{{ key }}" type="number" name="{{ key }}" min="{{ 60 if key == 'maintenance_backup_seconds' else 1 }}" max="{{ 3600 if key == 'maintenance_backup_seconds' else 100 if key == 'maintenance_backup_keep' else 3650 }}" value="{{ s.get(key,default) }}" required>
     {% endfor %}
     <button type="submit">Save maintenance settings</button>
   </form>
@@ -18,7 +18,7 @@
   <button class="secondary database-action" onclick="runDatabaseAction('backup')">Create verified backup</button>
   <button class="secondary database-action" onclick="runDatabaseAction('check')">Quick health check</button>
   <button class="secondary database-action" onclick="runDatabaseAction('deep-check')">Full integrity check</button>
-  <p class="hint">Backups are stored beside the database in its .backups directory and contain full settings and history. Copy verified backups to separate storage for protection against device failure. Compaction is an offline operation; see the database maintenance documentation.</p>
+  <p class="hint">Backups are stored beside the database in its .backups directory and contain full settings and history. Age and count limits apply after a new backup is verified. Storage counts refresh at most once per minute. Copy verified backups to separate storage for protection against device failure. Compaction is an offline operation; see the database maintenance documentation.</p>
   <div id="database-action-result" aria-live="polite"></div>
 </div>
 <script>

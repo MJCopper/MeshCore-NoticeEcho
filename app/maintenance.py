@@ -15,21 +15,25 @@ import time
 import uuid
 from contextlib import nullcontext, closing
 import logging
+import threading
+from . import history_metadata
 
 logger = logging.getLogger('wx_echo.database')
 QUERY_SECONDS = 0.25
 CLEAN_SECONDS = 10.0
-BACKUP_SECONDS = 60.0
+BACKUP_SECONDS = 600.0
+STORAGE_CACHE_SECONDS = 60.0
 BATCH_SIZE = 50
 BATCHES = 100
 
 DEFAULTS = {"maintenance_enabled": True, "maintenance_history_days": 90,
             "maintenance_log_days": 90, "maintenance_event_days": 30,
             "maintenance_error_days": 30, "maintenance_stale_days": 30,
-            "maintenance_backup_keep": 7}
+            "maintenance_backup_keep": 7, "maintenance_backup_days": 30,
+            "maintenance_backup_seconds": 600}
 TABLES = ("settings", "service_history", "transmit_log", "errors", "events",
           "bom_current", "alert_state", "rfs_incidents", "traffic_items", "history", "rfs_history",
-          "source_catalogue", "source_snapshots", "bom_products", "bom_product_aliases", "bom_episodes", "bom_announcements", "bom_scope_events")
+          "source_catalogue", "source_snapshots", "bom_products", "bom_product_aliases", "bom_episodes", "bom_announcements", "bom_scope_events", "notice_catalogue_snapshots")
 PENDING = "('queued','deferred','failed','interrupted')"
 SCOPE_PROTECTION = ' OR id IN (SELECT history_id FROM bom_scope_events WHERE history_id IS NOT NULL)'
 # Keep identity anchors even after stale current records leave the snapshot.
@@ -73,16 +77,18 @@ def connection(db, *, write=False, operation='maintenance read', budget=None):
                 conn.execute(f'PRAGMA busy_timeout={BUSY_MILLISECONDS}')
 
 
-def storage(db):
+def storage(db, *, detailed=True):
     path = Path(db.path)
     with connection(db) as conn:
         page_size = conn.execute("PRAGMA page_size").fetchone()[0]
         pages = conn.execute("PRAGMA page_count").fetchone()[0]
         free = conn.execute("PRAGMA freelist_count").fetchone()[0]
-        existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        counts = {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in TABLES if table in existing}
-        protection = PROTECTED if 'bom_scope_events' in existing else PROTECTED.replace(SCOPE_PROTECTION,'')
-        protected = conn.execute(f"SELECT COUNT(*) FROM service_history WHERE {protection}").fetchone()[0]
+        counts = {}; protected = None
+        if detailed:
+            existing = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            counts = {table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] for table in TABLES if table in existing}
+            protection = PROTECTED if 'bom_scope_events' in existing else PROTECTED.replace(SCOPE_PROTECTION,'')
+            protected = conn.execute(f"SELECT COUNT(*) FROM service_history WHERE {protection}").fetchone()[0]
     return {"database_bytes": path.stat().st_size if path.is_file() else 0,
             "wal_bytes": Path(str(path)+"-wal").stat().st_size if Path(str(path)+"-wal").is_file() else 0,
             "logical_bytes": pages*page_size, "reusable_bytes": free*page_size,
@@ -99,23 +105,31 @@ def verify(path, deep=False):
         return {"result": "ok", "deep": deep, "checked_at": stamp()}
 
 
-def backup(db, keep):
+def backup_created(path):
+    try:
+        return datetime.strptime(path.name.split('-')[1],'%Y%m%dT%H%M%SZ').replace(tzinfo=timezone.utc).timestamp()
+    except (ValueError,IndexError):
+        return path.stat().st_mtime
+
+
+def backup(db, keep, *, seconds=None, days=30):
     if db.path == ":memory:":
         return {"status": "unavailable", "reason": "In-memory database"}
     source = Path(db.path).resolve()
     directory = source.parent / (source.name+".backups")
     directory.mkdir(mode=0o700, exist_ok=True)
-    info = storage(db)
+    info = storage(db, detailed=False)
     if info["free_disk_bytes"] < info["logical_bytes"]*2 + 1024*1024:
         raise RuntimeError("Insufficient disk space for a verified database backup")
     target = directory / ("noticeecho-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+uuid.uuid4().hex[:8]+".db")
     temporary = target.with_suffix(".partial")
     started = time.monotonic()
+    allowance = BACKUP_SECONDS if seconds is None else seconds
     def progress(status, remaining, total):
         db.maintenance_activity = dict(stage='backup', remaining_pages=remaining, total_pages=total,
-                                       elapsed_seconds=round(time.monotonic()-started, 3))
-        if time.monotonic()-started >= BACKUP_SECONDS:
-            raise TimeoutError('Database backup exceeded its time budget; retry later')
+                                       elapsed_seconds=round(time.monotonic()-started, 3), budget_seconds=allowance)
+        if time.monotonic()-started >= allowance:
+            raise TimeoutError(f'Database backup exceeded its {allowance:g}-second time budget; increase Backup time limit or check storage performance')
     try:
         with connection(db) as src, closing(sqlite3.connect(temporary)) as dest:
             src.backup(dest, pages=256, sleep=0.01, progress=progress)
@@ -123,10 +137,14 @@ def backup(db, keep):
         check = verify(temporary)
         temporary.replace(target)
         # Rotate only after the new snapshot has been verified and published.
-        previous = [target] + sorted((p for p in directory.glob("noticeecho-*.db") if p != target), key=lambda p: (p.stat().st_mtime_ns,p.name), reverse=True)
-        for old in previous[max(1,keep):]:
-            if old != target:
+        previous = [target] + sorted((p for p in directory.glob("noticeecho-*.db") if p != target), key=lambda p: (backup_created(p),p.stat().st_mtime_ns,p.name), reverse=True)
+        cutoff = (datetime.now(timezone.utc)-timedelta(days=days)).timestamp()
+        for index, old in enumerate(previous):
+            if old != target and (index >= max(1,keep) or backup_created(old) < cutoff):
                 old.unlink()
+        for old in directory.glob('noticeecho-*.partial*'):
+            if old != temporary and old.suffix in ('.partial','.partial-wal','.partial-shm') and backup_created(old) < cutoff:
+                old.unlink(missing_ok=True)
         return {"status": "verified", "path": str(target), "bytes": target.stat().st_size, "check": check}
     finally:
         temporary.unlink(missing_ok=True)
@@ -229,6 +247,36 @@ def clean(db, settings):
     return deleted
 
 
+def normalise_history(db):
+    """Resume lossless metadata reduction only after the maintenance backup."""
+    cursor = db.get_setting('maintenance_metadata_cursor', 0)
+    started = time.monotonic(); changed = 0; saved_bytes = 0
+    while time.monotonic()-started < 5:
+        with connection(db, write=True, operation='share history catalogues', budget=QUERY_SECONDS) as conn:
+            rows = conn.execute('SELECT id,metadata FROM service_history WHERE id>? ORDER BY id LIMIT ?',
+                                (cursor, BATCH_SIZE)).fetchall()
+            for identity, text in rows:
+                try:
+                    value = json.loads(text or '{}')
+                except (ValueError, TypeError):
+                    continue
+                if not isinstance(value, dict):
+                    continue
+                reduced = history_metadata.compact(conn, value)
+                if reduced is not value:
+                    encoded = json.dumps(reduced)
+                    conn.execute('UPDATE service_history SET metadata=? WHERE id=?', (encoded, identity))
+                    changed += 1; saved_bytes += len(text.encode())-len(encoded.encode())
+            if rows:
+                cursor = rows[-1][0]
+                conn.execute("INSERT INTO settings(key,value) VALUES ('maintenance_metadata_cursor',?) "
+                             'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (json.dumps(cursor),))
+        if len(rows)<BATCH_SIZE:
+            return dict(changed=changed,saved_bytes=saved_bytes,cursor=cursor,deferred=False)
+        time.sleep(.005)
+    return dict(changed=changed,saved_bytes=saved_bytes,cursor=cursor,deferred=True)
+
+
 class Maintenance:
     def __init__(self, db):
         self.db = db
@@ -240,13 +288,24 @@ class Maintenance:
         self.last_run = db.get_setting("maintenance_last_run", {})
         self.last_backup = db.get_setting("maintenance_last_backup", {})
         self.last_check = db.get_setting("maintenance_last_check", {})
+        self._storage_lock = threading.Lock()
+        self._storage_cache = None
 
     def settings(self):
         saved = self.db.all_settings()
         result = DEFAULTS | {key:saved[key] for key in DEFAULTS if key in saved}
         for key in DEFAULTS.keys()-{"maintenance_enabled"}:
-            result[key] = max(1,min(3650,int(result[key])))
+            maximum = 3600 if key=='maintenance_backup_seconds' else 100 if key=='maintenance_backup_keep' else 3650
+            minimum = 60 if key=='maintenance_backup_seconds' else 1
+            result[key] = max(minimum,min(maximum,int(result[key])))
         return result
+
+    def _storage(self, refresh=False):
+        with self._storage_lock:
+            now = time.monotonic()
+            if refresh or self._storage_cache is None or now-self._storage_cache[0]>=STORAGE_CACHE_SECONDS:
+                self._storage_cache = (now,storage(self.db) | {'sampled_at':stamp()})
+            return dict(self._storage_cache[1])
 
     def start(self):
         self.scheduler = asyncio.create_task(self._schedule())
@@ -314,6 +373,8 @@ class Maintenance:
             result.update(await self._thread(self._work,action),status="success")
             if result.get('cleanup', {}).get('deferred'):
                 result['status'] = 'deferred'
+            if result.get('metadata', {}).get('deferred'):
+                result['status'] = 'deferred'
         except Exception as exc:
             result.update(status="failed",error=str(exc))
         result["finished"]=stamp()
@@ -333,7 +394,8 @@ class Maintenance:
         settings = self.settings()
         output = {"settings_used":settings}
         if action in ("maintenance","backup"):
-            self.last_backup = backup(self.db,settings["maintenance_backup_keep"])
+            self.last_backup = backup(self.db,settings["maintenance_backup_keep"],
+                                      seconds=settings['maintenance_backup_seconds'],days=settings['maintenance_backup_days'])
             self.db.set_setting("maintenance_last_backup",self.last_backup)
             output["backup"] = self.last_backup
         if action in ("maintenance","check","deep-check"):
@@ -348,6 +410,12 @@ class Maintenance:
             self.db.set_setting("maintenance_last_check",self.last_check)
             output["check"]=self.last_check
         if action == "maintenance":
+            try:
+                output['metadata'] = normalise_history(self.db)
+            except sqlite3.OperationalError as exc:
+                if not locked(exc) and getattr(exc, 'sqlite_errorcode', 0)!=sqlite3.SQLITE_INTERRUPT:
+                    raise
+                output['metadata'] = dict(deferred=True,reason='Database busy; metadata sharing will resume')
             output["deleted"]=clean(self.db,settings)
             output['cleanup'] = dict(getattr(self.db, 'maintenance_activity', {}))
             self.db.maintenance_activity = dict(stage='checkpoint and optimize')
@@ -355,7 +423,7 @@ class Maintenance:
                 output["checkpoint"]=list(conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
                 conn.execute("PRAGMA optimize")
         self.db.maintenance_activity = dict(stage='storage')
-        output["storage"]=storage(self.db)
+        output["storage"]=self._storage(refresh=True)
         self.db.maintenance_activity = dict(stage='idle')
         return output
 
@@ -369,7 +437,7 @@ class Maintenance:
     async def status(self):
         try:
             settings=await asyncio.to_thread(self.settings)
-            info=await asyncio.to_thread(storage,self.db)
+            info=await asyncio.to_thread(self._storage)
         except sqlite3.Error as exc:
             settings=DEFAULTS.copy()
             info=dict(error=str(exc), unavailable=True)
@@ -396,6 +464,8 @@ def main():
     parser.add_argument("action", choices=("check","deep-check","backup","compact"))
     parser.add_argument("--database",required=True)
     parser.add_argument("--confirm-stopped",action="store_true",help="Confirm NoticeEcho is stopped before compaction")
+    parser.add_argument('--backup-timeout-seconds',type=int,default=600,choices=range(60,3601),metavar='60..3600')
+    parser.add_argument('--backup-retention-days',type=int,default=30,choices=range(1,3651),metavar='1..3650')
     args=parser.parse_args()
     path=Path(args.database).resolve()
     if not path.is_file():
@@ -407,7 +477,7 @@ def main():
         if args.action in ("check","deep-check"):
             result=verify(path,args.action=="deep-check")
         else:
-            result={"backup":backup(db,7)}
+            result={"backup":backup(db,7,seconds=args.backup_timeout_seconds,days=args.backup_retention_days)}
             if args.action=="compact":
                 verify(path,True)
                 info=storage(db)

@@ -25,6 +25,7 @@ from .config import DEFAULT_SETTINGS, STATE_EXPIRY_HOURS
 from . import catalogue
 from . import bom_episodes
 from . import bom_scope
+from . import history_metadata
 from .database_runtime import BUSY_MILLISECONDS, Contention, filesystem, defer_locked
 
 SCHEMA = """
@@ -207,6 +208,7 @@ def _now() -> str:
 SCHEMA += catalogue.SCHEMA
 SCHEMA += bom_episodes.SCHEMA
 SCHEMA += bom_scope.SCHEMA
+SCHEMA += history_metadata.SCHEMA
 
 
 class Database:
@@ -647,7 +649,7 @@ class Database:
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (_now(), source, external_id, title, area, disposition,
                  transmit_status, transmitted_text, detail, revision_hash,
-                 json.dumps(metadata or {})),
+                 json.dumps(history_metadata.compact(self._conn, metadata or {}))),
             )
             if bom_announcement is not None:
                 if not self.bom_episodes._register(self._conn, history_id=cur.lastrowid, **bom_announcement):
@@ -824,6 +826,9 @@ class Database:
             except (TypeError, ValueError):
                 item["delivery_parts"] = []
             out.append(item)
+        with self._lock:
+            for item in out:
+                item['metadata'] = history_metadata.expand(self._conn, item['metadata'])
         return out
 
     # Compatibility methods for the existing BOM poller and dashboard.

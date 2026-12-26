@@ -12,12 +12,16 @@ On **Settings → Database Maintenance**, configure retention, inspect storage a
 | Errors | 30 days |
 | Stale notice grace period | 30 days |
 | Verified backups to retain | 7 |
+| Maximum backup age | 30 days |
+| Backup copy time limit | 600 seconds |
 
-Retention accepts 1–3650 days; backup retention accepts 1–100 snapshots. Protected records can remain longer than the configured retention.
+Retention accepts 1–3650 days, the backup count accepts 1–100 snapshots and the backup copy time limit accepts 60–3600 seconds. The count and age limits both apply: an older-than-30-day snapshot is removed after a replacement is verified even when the count limit has not been reached. Failed backups preserve the last verified snapshot regardless of age. Protected records can remain longer than the configured history retention. Existing history retention choices are preserved on upgrade.
 
 ## Protection and cleanup
 
 Maintenance creates and verifies a consistent SQLite snapshot before deleting anything. Backup or health-check failure stops cleanup. Deletes commit in batches of up to 50 candidates, up to 100 batches per table, with a ten-second cleanup budget. Candidate scans first exclude records newer than retention. Each batch recomputes protection against current delivery state. Scan cursors are saved so subsequent runs progress past protected records. A busy or interrupted batch rolls back and is deferred; previously committed batches remain committed.
+
+After backup and health checks, maintenance also reduces repeated history metadata in batches of 50 records, with a five-second run budget and a durable cursor. Complete classification catalogue definitions are stored once in `notice_catalogue_snapshots`, identified by a content hash. Each History record keeps its exact selection/classification decision, catalogue version/provenance and snapshot reference. History queries reconstruct the original catalogue. New records use shared storage immediately; existing records are converted only after the maintenance backup. Conversion changes no transmitted text, reference, outcome, part evidence or History ID, and can reduce protected records without deleting them. Incomplete conversion is deferred and resumes on the next scheduled run. Backups include all shared definitions; they are not pruned separately from history.
 
 Maintenance writes share the application's database mutex. Individual cleanup queries use a 250ms execution budget and a 250ms SQLite busy timeout. These limits bound SQLite work and contention waits; they cannot interrupt blocked operating-system or network-filesystem I/O. New indexes support protected-history and pending-provider lookups. The stage, deferred work and batch duration are available in database diagnostics.
 
@@ -31,7 +35,9 @@ Settings, feed health, migration markers, classification backups, troubleshootin
 
 Snapshots are written beside the database in `<database filename>.backups/`. New snapshots use temporary files, SQLite's online backup API, quick and foreign-key checks, restrictive file permissions and atomic publication. Rotation occurs only after successful verification. The UI shows the verified path and timestamp. Snapshots contain complete settings, including connection secrets, and history; retain their restricted permissions.
 
-Online copying reports page progress and aborts after a 60-second budget when the backup API next reports progress, including lock retries. Connections are explicitly closed and temporary database/WAL/SHM files are cleaned up. An interrupted copy does not replace or rotate verified backups. Integrity checks and publication follow a completed copy.
+Online copying reports page progress and aborts after the configured budget when the backup API next reports progress, including lock retries. The default is ten minutes, allowing larger databases and slower disks to finish. Backup preflight reads page/disk sizes without recounting History or evaluating protection. Connections are explicitly closed and temporary database/WAL/SHM files are cleaned up. An interrupted copy does not replace or rotate verified backups. Integrity checks and publication follow a completed copy. Rotation uses the creation timestamp in the backup filename, so copying an old backup does not extend its lifetime; stale temporary backup artifacts beyond the age limit are also removed after successful publication.
+
+The database settings page samples detailed storage/count/protection statistics at most once per minute, sharing the result between concurrent requests. A completed maintenance/check/backup action refreshes the sample. Radio and source worker diagnostics remain live. This avoids a full protection scan on every ten-second page refresh.
 
 Copy verified snapshots to separate storage to protect against loss of the device or volume. Backups beside the database protect against application mistakes, not loss of that storage. Restore with NoticeEcho stopped: preserve the existing database and its WAL/SHM files, replace the database with the chosen verified snapshot, remove the old database's WAL/SHM files from the active location, then restart. Do not combine a restored database with an unrelated WAL.
 
@@ -42,6 +48,8 @@ docker compose exec -T notice-echo python -m app.maintenance backup --database /
 ```
 
 Use the active database path shown on Troubleshoot when your configuration differs. Native installations can run the same module with their installed Python environment.
+
+The CLI defaults to a 600-second copy budget and 30-day maximum snapshot age. Override these with `--backup-timeout-seconds 900` or `--backup-retention-days 30` when needed; the CLI retains its seven-snapshot count cap. Scheduled/manual web actions use the saved database maintenance settings.
 
 ## Health checks and compaction
 
@@ -68,6 +76,8 @@ The confirmation flag is an operator assertion, not automatic detection of every
 See [implementation validation](database-maintenance-audit.md).
 
 For polling recovery, readiness and database lock diagnostics, see [database lock recovery](database-lock-recovery.md).
+
+See [storage recovery validation](database-storage-validation.md) for backup timeout/age tests, historical evidence preservation and an isolated database reduction trial.
 
 The shared source catalogue is included in backups and table counts. Absent catalogue entries become eligible for stale-notice cleanup after two successful missing snapshots and the configured grace period since last observation. Pending deliveries are protected; display filtering never deletes records. See [current items](current-items.md).
 

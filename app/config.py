@@ -102,6 +102,8 @@ DEFAULT_SETTINGS: dict = {
     "maintenance_error_days": 30,
     "maintenance_stale_days": 30,
     "maintenance_backup_keep": 7,
+    "maintenance_backup_days": 30,
+    "maintenance_backup_seconds": 600,
     "geographic_policy": None,
     "bom_notice_selection": None,
     "rfs_notice_selection": None,

@@ -1,0 +1,63 @@
+# Database storage recovery validation
+
+Implemented and validated on 26 December 2026. These changes address maintenance being blocked by a fixed 60-second backup limit, repeated large classification catalogues in history and frequent protection/count scans from the database settings page.
+
+Final result: **1,344 tests passed in 52.89 seconds**, with one existing dependency deprecation warning. All **12 browser combinations passed**, and the isolated database audit passed. Changed Python syntax, documentation links and `git diff --check` passed.
+
+Full-suite log: `/tmp/noticeecho-storage-complete-suite.log`. Command:
+
+```sh
+UV_CACHE_DIR=/tmp/noticeecho-uv-cache uv run --no-project --with-requirements requirements.txt --with pytest --with pytest-asyncio --with respx pytest
+```
+
+## Behaviour
+
+- Backups default to a configurable 600-second copy allowance (60–3600 seconds).
+- Snapshots older than 30 days are removed after a new verified snapshot is published. The existing snapshot-count cap also applies. Failed copy/verification does not remove the last known-good backup. Filename creation dates prevent copies of old snapshots from resetting their age; expired temporary artifacts are also cleaned up.
+- Backup preflight reads storage sizes without recounting history. Detailed settings-page statistics share a 60-second cache across concurrent callers and refresh after maintenance actions.
+- New History records reference complete shared catalogue definitions. Existing records are converted only after a verified maintenance backup, in short transactions of up to 50 records with a five-second allowance and durable resume cursor. History queries reconstruct the original definitions. Message text, decisions, classifications, references, delivery parts/outcomes and IDs are preserved.
+- Existing history retention settings are preserved. A 30-day backup limit does not automatically change history retention to 30 days.
+
+## Regression checks
+
+[test_database_storage_recovery.py](../tests/test_database_storage_recovery.py) covers age/count limits, expired last-good preservation on verification failure, stale temporary artifacts, backups exceeding 60 seconds, configurable limits, cheap backup preflight, concurrent cached statistics, lossless metadata sharing, catalogue version separation, rollback, durable bounded resume, restart, restored snapshot evidence and API validation.
+
+The full suite also retains protection/retention, WAL, compaction, failed backups, interrupted work, source polling, BOM scope, delivery recovery and classification tests. One older source-catalogue test used a fixed October date for a supposedly recent record; it now sets that record's age relative to the test date.
+
+## Browser checks
+
+[browser_database_recovery.py](../tests/browser_database_recovery.py) passes **12 combinations**: database settings and worker failure/recovery at 390px/1440px, in dark/light themes. It saves/reloads the 30-day backup age and configurable copy allowance, checks responsive layouts, readiness and worker diagnostics, and requires no JavaScript errors or radio submissions.
+
+Screenshots/results: `/tmp/noticeecho-storage-browser/`. Log: `/tmp/noticeecho-storage-browser.log`.
+
+## Isolated local database trial
+
+The affected installation reported a different database from the locally accessible installation. The following measurements are from an isolated copy of the local database and do not predict exact savings on the affected installation. The source was accessed read-only; the source application/settings were not modified.
+
+The trial created and verified a backup, converted old metadata, reconstructed every historical catalogue and compared semantic SHA-256 checksums of complete history records before deletion. All history values matched. Other existing data tables also matched before retention; existing settings were preserved.
+
+| Measurement | Result |
+|---|---:|
+| History records before reduction | 46,860 |
+| Existing metadata records reduced | 43,747 |
+| Distinct complete catalogue snapshots retained | 8 |
+| Repeated metadata bytes saved | 320,450,083 (about 306 MiB) |
+| Bounded conversion passes | 5 |
+| Reusable pages after metadata reduction | 289,075,200 bytes |
+
+A separate retention trial **on that copy only** used 30-day History/log retention and then performed offline compaction:
+
+| Measurement | Result |
+|---|---:|
+| History records removed under existing protection rules | 16,874 |
+| History records remaining | 29,986 |
+| Required identity/delivery anchors retained | All 18,252 |
+| Logical database before reduction | 644,468,736 bytes (about 615 MiB) |
+| Database after reduction, retention and offline compaction | 285,573,120 bytes (about 272 MiB) |
+| Full integrity check | OK |
+
+Old closed-episode BOM scope records remain eligible for their existing retention rules; these are distinct from permanent identity/pending-delivery anchors. No pending work or required identity anchor was removed. No radio messages were sent or reprocessed.
+
+Audit log: `/tmp/noticeecho-storage-audit-final.log`. Detailed audit: `/tmp/noticeecho-storage-audit-3yux0vl0/audit.json`.
+
+The running installation was not restarted, migrated or purged. Deployment and the next successful maintenance run are required to apply these changes there. Space released by metadata reduction/deletion becomes reusable inside SQLite; reducing the physical file requires the documented offline compaction procedure.

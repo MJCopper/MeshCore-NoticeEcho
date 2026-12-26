@@ -212,6 +212,7 @@ def test_retention_protects_pending_and_recent_missing(db, source):
     snapshot(db, source, ['present'])
     snapshot(db, source, ['present'])
     db._conn.execute("UPDATE source_catalogue SET last_seen='2000-01-01T00:00:00+00:00' WHERE item_id IN ('old','pending')")
+    db._conn.execute("UPDATE source_catalogue SET last_seen=? WHERE item_id='recent'", (datetime.now(timezone.utc).isoformat(),))
     db._conn.commit()
     db.add_service_history(source, 'pending', 'Pending', '', transmit_status='deferred')
     clean(db, DEFAULTS)
