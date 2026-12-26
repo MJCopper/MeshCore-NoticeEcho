@@ -17,6 +17,7 @@ root=Path(tempfile.mkdtemp(prefix='noticeecho-live-progress-browser-'))
 fixture=environment.__wrapped__();app=next(fixture);db=app.state.db;app.include_router(router)
 manager=Maintenance(db);app.state.maintenance=manager
 manager.running=True;manager.last={'action':'maintenance','status':'running','started':datetime.now(timezone.utc).isoformat()}
+db.maintenance_job_pass=3
 client=TestClient(app);errors=[];results=[]
 with sync_playwright() as p:
  browser=p.chromium.launch(executable_path=os.environ.get('PLAYWRIGHT_CHROMIUM_EXECUTABLE'),headless=True,args=['--no-sandbox'])
@@ -36,6 +37,7 @@ with sync_playwright() as p:
    page.goto('http://noticeecho.test/settings/database',wait_until='networkidle')
    page.wait_for_function("document.getElementById('database-live-progress').textContent.includes('120 deleted')")
    assert '500 scanned' in page.locator('#database-live-progress').inner_text()
+   assert 'Maintenance pass: 3' in page.locator('#database-live-progress').inner_text()
    assert 'Deferred events: Busy' in page.locator('#database-live-progress').inner_text()
    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
    page.screenshot(path=str(root/f'{theme}-{width}-cleanup.png'),full_page=True)

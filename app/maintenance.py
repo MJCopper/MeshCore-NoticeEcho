@@ -26,6 +26,10 @@ STORAGE_CACHE_SECONDS = 60.0
 BACKUP_RESERVE_BYTES = 256 * 1024 * 1024
 BATCH_SIZE = 50
 BATCHES = 100
+JOB_PAUSE_SECONDS = 0.2
+STALLED_PASSES = 3
+CLEAN_TABLES = ('bom_scope_events','bom_announcements','source_catalogue','rfs_incidents',
+                'traffic_items','bom_current','alert_state','service_history','transmit_log','events','errors')
 
 DEFAULTS = {"maintenance_enabled": True, "maintenance_history_days": 90,
             "maintenance_log_days": 90, "maintenance_event_days": 30,
@@ -194,8 +198,8 @@ def backup(db, keep, *, seconds=None, days=30):
             Path(str(temporary)+suffix).unlink(missing_ok=True)
 
 
-def clean(db, settings):
-    now = datetime.now(timezone.utc)
+def clean(db, settings, job=None):
+    now = job['cutoff_time'] if job is not None else datetime.now(timezone.utc)
     cutoff = lambda days: (now-timedelta(days=days)).isoformat(timespec="seconds")
     stale = cutoff(settings["maintenance_stale_days"])
     queries = {
@@ -240,16 +244,21 @@ def clean(db, settings):
     batches = {table:0 for table in queries}
     started = time.monotonic()
     saved = getattr(db, 'get_setting', lambda key, default: default)
-    cursors = dict(saved('maintenance_scan_cursors', {}))
+    cursors = dict(job['cursors']) if job is not None and 'cursors' in job else dict(saved('maintenance_scan_cursors', {}))
+    if job is not None and job.pop('reset_cursors',False):cursors={}
     policy={key:settings[key] for key in ('maintenance_history_days','maintenance_log_days',
                                          'maintenance_event_days','maintenance_error_days','maintenance_stale_days')}
-    if saved('maintenance_retention_policy',None)!=policy:
+    if job is None and saved('maintenance_retention_policy',None)!=policy:
         cursors={}  # A new shorter cutoff must revisit previously skipped IDs.
-    sizes = dict(saved('maintenance_batch_sizes', {}))
+    sizes = dict(job['batch_sizes']) if job is not None and 'batch_sizes' in job else dict(saved('maintenance_batch_sizes', {}))
     order = list(queries)
-    first = saved('maintenance_next_table', 'service_history')
+    first = job['next_table'] if job is not None and 'next_table' in job else saved('maintenance_next_table', 'service_history')
     offset = order.index(first) if first in order else 0
     waiting = order[offset:]+order[:offset]
+    if job is not None:waiting=[table for table in waiting if table not in job['completed']]
+    base={key:dict(job.get(key,{})) if job is not None else {} for key in ('scanned','deleted','batches')}
+    def cumulative(key):return {table:base[key].get(table,0)+value for table,value in locals_counts[key].items()}
+    locals_counts={'scanned':scanned,'deleted':deleted,'batches':batches}
     deferred = []
     # One committed batch per turn prevents an early table monopolising the
     # run. Save the next waiting table as well as each table's row cursor.
@@ -261,20 +270,23 @@ def clean(db, settings):
         where,args = queries[table]
         batch_size = max(1,min(BATCH_SIZE,int(sizes.get(table,BATCH_SIZE))))
         batch_started = time.monotonic()
-        activity(db,'cleanup',table=table,deferred=list(deferred),scanned=dict(scanned),
-                 deleted=dict(deleted),batches=dict(batches),batch_size=batch_size,phase='scanning',
+        activity(db,'cleanup',table=table,deferred=list(deferred),scanned=cumulative('scanned'),
+                 deleted=cumulative('deleted'),batches=cumulative('batches'),batch_size=batch_size,phase='scanning',
                  elapsed_seconds=round(time.monotonic()-started,3))
         try:
             with connection(db,budget=QUERY_SECONDS) as conn:
                 scan_where,scan_args = scans[table]
-                candidates = [r[0] for r in conn.execute(f'SELECT rowid FROM {table} WHERE rowid>? AND ({scan_where}) ORDER BY rowid LIMIT ?',
-                                                        (cursors.get(table,0),*scan_args,batch_size))]
+                bound=' AND rowid<=?' if job is not None else ''
+                args_bound=(job['limits'][table],) if job is not None else ()
+                candidates = [r[0] for r in conn.execute(f'SELECT rowid FROM {table} WHERE rowid>?{bound} AND ({scan_where}) ORDER BY rowid LIMIT ?',
+                                                        (cursors.get(table,0),*args_bound,*scan_args,batch_size))]
             if not candidates:
                 cursors[table] = 0
+                if job is not None:job['completed'].add(table)
                 continue
             with connection(db,write=True,operation='cleanup '+table,budget=QUERY_SECONDS) as conn:
-                activity(db,'cleanup',table=table,deferred=list(deferred),scanned=dict(scanned),
-                         deleted=dict(deleted),batches=dict(batches),batch_size=batch_size,phase='deleting')
+                activity(db,'cleanup',table=table,deferred=list(deferred),scanned=cumulative('scanned'),
+                         deleted=cumulative('deleted'),batches=cumulative('batches'),batch_size=batch_size,phase='deleting')
                 marks = ','.join('?' for _ in candidates)
                 count = conn.execute(f'DELETE FROM {table} WHERE rowid IN ({marks}) AND ({where})',(*candidates,*args)).rowcount
             cursors[table] = candidates[-1]
@@ -285,7 +297,7 @@ def clean(db, settings):
             if interrupted and batch_size>1:
                 sizes[table] = max(1,batch_size//2)
                 activity(db,'cleanup',table=table,phase='retrying smaller batch',batch_size=sizes[table],
-                         scanned=dict(scanned),deleted=dict(deleted),deferred=list(deferred))
+                         scanned=cumulative('scanned'),deleted=cumulative('deleted'),deferred=list(deferred))
                 waiting.insert(0,table)
                 continue
             deferred.append(dict(table=table,reason='Busy' if locked(exc) else 'Query time budget reached',
@@ -297,25 +309,28 @@ def clean(db, settings):
             # Removing old scope provenance can release history rows already
             # inspected in an earlier turn of this same run.
             cursors['service_history']=0
+            if job is not None:job['completed'].discard('service_history')
             if 'service_history' not in waiting and batches['service_history']<BATCHES:
                 waiting.append('service_history')
         if count and table=='service_history':
             # Earlier log turns may have retained attempts linked to history
             # that has only now expired.
             cursors['transmit_log']=0
+            if job is not None:job['completed'].discard('transmit_log')
             if 'transmit_log' not in waiting and batches['transmit_log']<BATCHES:
                 waiting.append('transmit_log')
         scanned[table] += len(candidates)
         batches[table] += 1
-        db.maintenance_totals=dict(getattr(db,'maintenance_totals',{}),scanned=dict(scanned),
-                                   deleted=dict(deleted),batches=dict(batches))
+        db.maintenance_totals=dict(getattr(db,'maintenance_totals',{}),scanned=cumulative('scanned'),
+                                   deleted=cumulative('deleted'),batches=cumulative('batches'))
         activity(db,'cleanup',table=table,phase='batch committed',batch_size=batch_size,
-                 scanned=dict(scanned),deleted=dict(deleted),batches=dict(batches),deferred=list(deferred))
+                 scanned=cumulative('scanned'),deleted=cumulative('deleted'),batches=cumulative('batches'),deferred=list(deferred))
         elapsed = time.monotonic()-batch_started
         if elapsed<QUERY_SECONDS/4:
             sizes[table] = min(BATCH_SIZE,batch_size*2)
         if len(candidates)<batch_size:
             cursors[table] = 0
+            if job is not None:job['completed'].add(table)
         elif batches[table]>=BATCHES:
             deferred.append(dict(table=table,reason='Batch limit reached; scan will resume'))
         else:
@@ -323,7 +338,7 @@ def clean(db, settings):
         time.sleep(.005)
     next_table = waiting[0] if waiting else deferred[0]['table'] if deferred else 'service_history'
     db.maintenance_activity = dict(stage='cleanup finished',deferred=deferred,cursors=cursors,
-                                   scanned=scanned,batches=batches,next_table=next_table,
+                                   scanned=cumulative('scanned'),batches=cumulative('batches'),next_table=next_table,
                                    elapsed_seconds=round(time.monotonic()-started,3))
     if hasattr(db,'set_setting'):
         try:
@@ -335,22 +350,28 @@ def clean(db, settings):
             if not locked(exc):
                 raise
             deferred.append(dict(table='settings',reason='Busy; scan progress not fully saved'))
+    if job is not None:
+        for key in base:job[key]=cumulative(key)
+        job.update(cursors=dict(cursors),batch_sizes=dict(sizes),next_table=next_table)
 
     return deleted
 
 
-def normalise_history(db):
+def normalise_history(db, job=None):
     """Resume lossless metadata reduction only after the maintenance backup."""
     cursor = db.get_setting('maintenance_metadata_cursor', 0)
     size=max(1,min(BATCH_SIZE,int(db.get_setting('maintenance_metadata_batch_size',BATCH_SIZE))))
     started = time.monotonic(); changed = 0; saved_bytes = 0
+    base_changed=job.get('metadata_changed',0) if job is not None else 0
+    base_bytes=job.get('metadata_saved_bytes',0) if job is not None else 0
     while time.monotonic()-started < 5:
         batch_changed=0;batch_bytes=0
-        activity(db,'reducing history metadata',cursor=cursor,batch_size=size,changed=changed,saved_bytes=saved_bytes)
+        activity(db,'reducing history metadata',cursor=cursor,batch_size=size,changed=base_changed+changed,saved_bytes=base_bytes+saved_bytes)
         try:
             with connection(db, write=True, operation='share history catalogues', budget=QUERY_SECONDS) as conn:
-                rows = conn.execute('SELECT id,metadata FROM service_history WHERE id>? ORDER BY id LIMIT ?',
-                                    (cursor,size)).fetchall()
+                bound=' AND id<=?' if job is not None else ''
+                args=(cursor,job['limits']['service_history'],size) if job is not None else (cursor,size)
+                rows = conn.execute('SELECT id,metadata FROM service_history WHERE id>?'+bound+' ORDER BY id LIMIT ?',args).fetchall()
                 for identity, text in rows:
                     try:
                         value = json.loads(text or '{}')
@@ -374,8 +395,11 @@ def normalise_history(db):
             raise
         changed+=batch_changed;saved_bytes+=batch_bytes
         if rows:cursor=rows[-1][0]
-        db.maintenance_totals=dict(getattr(db,'maintenance_totals',{}),metadata=dict(changed=changed,saved_bytes=saved_bytes))
-        activity(db,'reducing history metadata',cursor=cursor,batch_size=size,changed=changed,saved_bytes=saved_bytes,
+        if job is not None:
+            job['metadata_changed']=base_changed+changed;job['metadata_saved_bytes']=base_bytes+saved_bytes
+            job['metadata_cursor']=cursor
+        db.maintenance_totals=dict(getattr(db,'maintenance_totals',{}),metadata=dict(changed=base_changed+changed,saved_bytes=base_bytes+saved_bytes))
+        activity(db,'reducing history metadata',cursor=cursor,batch_size=size,changed=base_changed+changed,saved_bytes=base_bytes+saved_bytes,
                  elapsed_seconds=round(time.monotonic()-started,3))
         if len(rows)<size:
             return dict(changed=changed,saved_bytes=saved_bytes,cursor=cursor,deferred=False,batch_size=size)
@@ -454,6 +478,7 @@ class Maintenance:
         self.running = True
         self.last = {"action": action, "status": "running", "started": stamp()}
         self.db.maintenance_totals={}
+        self.db.maintenance_job_pass=0
         activity(self.db,'starting',action=action)
         self.task = asyncio.create_task(self._run(action))
         return self.last.copy()
@@ -513,6 +538,7 @@ class Maintenance:
                     metadata=totals.get('metadata',{}))
         result.update({key:last[key] for key in ('deleted','metadata','cleanup') if key in last})
         return dict(running=self.running,action=last.get('action'),status=last.get('status','idle'),
+                    pass_number=getattr(self.db,'maintenance_job_pass',0) if self.running else last.get('passes'),
                     elapsed_seconds=max(0,round(elapsed,1)),activity=dict(getattr(self.db,'maintenance_activity',{})),
                     updated_at=stamp(),error=last.get('error'),
                     result=result)
@@ -545,18 +571,10 @@ class Maintenance:
             self.db.set_setting("maintenance_last_check",self.last_check)
             output["check"]=self.last_check
         if action in ("maintenance","force-maintenance"):
-            if action == 'force-maintenance':
-                output['deleted']=clean(self.db,settings)
-                output['cleanup']=dict(getattr(self.db,'maintenance_activity',{}))
-            try:
-                output['metadata'] = normalise_history(self.db)
-            except sqlite3.OperationalError as exc:
-                if not locked(exc) and getattr(exc, 'sqlite_errorcode', 0)!=sqlite3.SQLITE_INTERRUPT:
-                    raise
-                output['metadata'] = dict(deferred=True,reason=('Database busy' if locked(exc) else 'Query time budget reached')+'; metadata sharing will resume')
-            if action == 'maintenance':
-                output["deleted"]=clean(self.db,settings)
-                output['cleanup'] = dict(getattr(self.db, 'maintenance_activity', {}))
+            output.update(self._complete(settings,action))
+            if output.get('stop_reason'):
+                output['storage']=dict(self._storage_cache[1]) if self._storage_cache else storage(self.db,detailed=False)
+                return output
             activity(self.db,'checkpoint and optimize')
             with connection(self.db, write=True, operation='checkpoint and optimize', budget=QUERY_SECONDS) as conn:
                 output["checkpoint"]=list(conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
@@ -565,6 +583,49 @@ class Maintenance:
         output["storage"]=self._storage(refresh=True)
         activity(self.db,'idle')
         return output
+
+    def _complete(self,settings,action):
+        activity(self.db,'capturing maintenance scope')
+        with connection(self.db) as conn:
+            limits={table:conn.execute(f'SELECT COALESCE(MAX(rowid),0) FROM {table}').fetchone()[0] for table in CLEAN_TABLES}
+        job=dict(cutoff_time=datetime.now(timezone.utc),limits=limits,completed=set(),reset_cursors=True)
+        cleanup_pending=metadata_pending=True
+        cleanup={};metadata={};stalled=0;passes=0;reason=None
+        def signature():
+            return (tuple(sorted(job['completed'])),sum(job.get('scanned',{}).values()),
+                    sum(job.get('deleted',{}).values()),job.get('metadata_cursor',0),
+                    job.get('metadata_changed',0),cleanup_pending,metadata_pending)
+        while cleanup_pending or metadata_pending:
+            if self.stopping.is_set():
+                reason='Application shutting down; committed progress saved';break
+            before=signature();passes+=1
+            self.db.maintenance_job_pass=passes
+            stages=('cleanup','metadata') if action=='force-maintenance' else ('metadata','cleanup')
+            for stage in stages:
+                if self.stopping.is_set():break
+                if stage=='cleanup' and cleanup_pending:
+                    clean(self.db,settings,job)
+                    cleanup=dict(getattr(self.db,'maintenance_activity',{}))
+                    cleanup_pending=bool(cleanup.get('deferred')) or len(job['completed'])<len(CLEAN_TABLES)
+                elif stage=='metadata' and metadata_pending:
+                    try:
+                        metadata=normalise_history(self.db,job)
+                    except sqlite3.OperationalError as exc:
+                        if not locked(exc) and getattr(exc,'sqlite_errorcode',0)!=sqlite3.SQLITE_INTERRUPT:raise
+                        metadata=dict(deferred=True,reason='Database busy or query interrupted; retrying')
+                    metadata_pending=bool(metadata.get('deferred'))
+            if not cleanup_pending and not metadata_pending:break
+            stalled=stalled+1 if signature()==before else 0
+            if stalled>=STALLED_PASSES:
+                reason=f'No progress for {stalled} consecutive passes; database busy or queries repeatedly interrupted';break
+            activity(self.db,'between maintenance passes',pass_number=passes,stalled_passes=stalled)
+            time.sleep(JOB_PAUSE_SECONDS)
+        if reason:
+            cleanup=dict(cleanup,deferred=[*cleanup.get('deferred',[]),dict(table='maintenance job',reason=reason)])
+        metadata.update(changed=job.get('metadata_changed',0),saved_bytes=job.get('metadata_saved_bytes',0),deferred=metadata_pending)
+        return dict(deleted=job.get('deleted',{}),cleanup=cleanup,metadata=metadata,
+                    passes=passes,completed_tables=len(job['completed']),scope_captured_at=job['cutoff_time'].isoformat(),
+                    stop_reason=reason)
 
     async def close(self):
         self.stopping.set()
