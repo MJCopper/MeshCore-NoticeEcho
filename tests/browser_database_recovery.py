@@ -20,7 +20,7 @@ from app.web.routes import router
 parser=argparse.ArgumentParser();parser.add_argument('--output',type=Path,default=Path('/tmp/noticeecho-database-browser'))
 root=parser.parse_args().output;root.mkdir(parents=True,exist_ok=True)
 fixture=environment.__wrapped__();app=next(fixture);db=app.state.db
-app.include_router(router);client=TestClient(app)
+app.include_router(router);client=TestClient(app);client.__enter__()
 states={source:dict(source=source,state='waiting',alive=True,ready=True,restarts=0,consecutive_failures=0,last_error='',last_recovery=None,next_attempt=None) for source in ('bom','rfs','traffic')}
 for attr,source in [('poller','bom'),('rfs_poller','rfs'),('traffic_poller','traffic')]:
  getattr(app.state,attr).worker=SimpleNamespace(snapshot=lambda source=source:states[source].copy())
@@ -50,6 +50,16 @@ with sync_playwright() as p:
    page.get_by_role('button',name='Save maintenance settings',exact=True).click()
    page.wait_for_function("document.getElementById('database-action-result').textContent==='Maintenance settings saved'")
    assert db.get_setting('maintenance_backup_days')==30 and db.get_setting('maintenance_backup_seconds')==900
+   before=dict(app.state.maintenance.last)
+   page.once('dialog',lambda dialog:dialog.dismiss())
+   page.get_by_role('button',name='Force maintenance / purge',exact=True).click()
+   assert app.state.maintenance.last==before
+   page.once('dialog',lambda dialog:dialog.accept())
+   page.get_by_role('button',name='Force maintenance / purge',exact=True).click()
+   page.wait_for_function("document.getElementById('database-action-result').textContent.includes('WITHOUT creating a backup')")
+   page.wait_for_function("['success','deferred'].some(state=>document.getElementById('database-status').textContent.includes('Last action: force-maintenance · '+state))")
+   assert app.state.maintenance.last['backup_skipped']
+   assert app.state.maintenance.last['status'] in ('success','deferred')
    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')
    page.screenshot(path=str(root/f'{theme}-{width}-settings.png'),full_page=True)
    results.append(dict(theme=theme,width=width,state='settings'))
@@ -74,6 +84,6 @@ with sync_playwright() as p:
  assert not errors,errors
  assert not app.state.tx.sent
  browser.close()
-fixture.close()
+client.__exit__(None,None,None);fixture.close()
 (root/'results.json').write_text(json.dumps(dict(layouts=results,javascript_errors=errors),indent=2))
 print(json.dumps(dict(layouts=len(results),javascript_errors=errors,radio_submissions=0,artifacts=str(root))))

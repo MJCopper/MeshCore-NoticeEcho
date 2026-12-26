@@ -129,7 +129,8 @@ async def bundle(request: Request):
 
 
 class DatabaseAction(BaseModel):
-    action: Literal['maintenance','backup','check','deep-check'] = 'maintenance'
+    action: Literal['maintenance','force-maintenance','backup','check','deep-check'] = 'maintenance'
+    confirm_purge: bool = False
 
 
 class MaintenanceSettings(BaseModel):
@@ -160,6 +161,8 @@ async def database_status(request: Request):
 
 @router.post('/database/action')
 async def database_action(request: Request, body: DatabaseAction):
+    if body.action=='force-maintenance' and not body.confirm_purge:
+        raise HTTPException(422,'Confirm permanent retention cleanup without an initial backup')
     try:
         return database_manager(request).trigger(body.action)
     except RuntimeError as exc:

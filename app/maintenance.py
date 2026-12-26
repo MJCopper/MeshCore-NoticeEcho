@@ -372,7 +372,7 @@ class Maintenance:
                 pass
 
     def trigger(self, action):
-        if action not in ("maintenance","backup","check","deep-check"):
+        if action not in ("maintenance","force-maintenance","backup","check","deep-check"):
             raise ValueError("Unknown database maintenance action")
         if self.running:
             raise RuntimeError("Database maintenance is already running")
@@ -427,12 +427,17 @@ class Maintenance:
     def _work(self, action):
         settings = self.settings()
         output = {"settings_used":settings}
+        if action == 'force-maintenance':
+            directory=Path(self.db.path).resolve().parent / (Path(self.db.path).name+'.backups')
+            if self.db.path != ':memory:' and directory.is_dir():
+                prune_backups(self.db,directory,settings['maintenance_backup_keep'],settings['maintenance_backup_days'])
+            output['backup_skipped'] = True
         if action in ("maintenance","backup"):
             self.last_backup = backup(self.db,settings["maintenance_backup_keep"],
                                       seconds=settings['maintenance_backup_seconds'],days=settings['maintenance_backup_days'])
             self.db.set_setting("maintenance_last_backup",self.last_backup)
             output["backup"] = self.last_backup
-        if action in ("maintenance","check","deep-check"):
+        if action in ("maintenance","force-maintenance","check","deep-check"):
             if self.db.path == ":memory:":
                 with connection(self.db) as conn:
                     checks=[r[0] for r in conn.execute("PRAGMA integrity_check" if action=="deep-check" else "PRAGMA quick_check")]
@@ -443,15 +448,19 @@ class Maintenance:
                 self.last_check=verify(Path(self.db.path).resolve(),action=="deep-check")
             self.db.set_setting("maintenance_last_check",self.last_check)
             output["check"]=self.last_check
-        if action == "maintenance":
+        if action in ("maintenance","force-maintenance"):
+            if action == 'force-maintenance':
+                output['deleted']=clean(self.db,settings)
+                output['cleanup']=dict(getattr(self.db,'maintenance_activity',{}))
             try:
                 output['metadata'] = normalise_history(self.db)
             except sqlite3.OperationalError as exc:
                 if not locked(exc) and getattr(exc, 'sqlite_errorcode', 0)!=sqlite3.SQLITE_INTERRUPT:
                     raise
                 output['metadata'] = dict(deferred=True,reason='Database busy; metadata sharing will resume')
-            output["deleted"]=clean(self.db,settings)
-            output['cleanup'] = dict(getattr(self.db, 'maintenance_activity', {}))
+            if action == 'maintenance':
+                output["deleted"]=clean(self.db,settings)
+                output['cleanup'] = dict(getattr(self.db, 'maintenance_activity', {}))
             self.db.maintenance_activity = dict(stage='checkpoint and optimize')
             with connection(self.db, write=True, operation='checkpoint and optimize', budget=QUERY_SECONDS) as conn:
                 output["checkpoint"]=list(conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone())
