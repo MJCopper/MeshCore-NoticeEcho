@@ -59,7 +59,9 @@ with sync_playwright() as p:
    page.wait_for_function("document.getElementById('database-action-result').textContent.includes('WITHOUT creating a backup')")
    page.wait_for_function("['success','deferred'].some(state=>document.getElementById('database-status').textContent.includes('Last action: force-maintenance · '+state))")
    assert app.state.maintenance.last['backup_skipped']
+   assert app.state.maintenance.last['check_skipped']
    assert app.state.maintenance.last['status'] in ('success','deferred')
+   assert 'Initial integrity check skipped for Force maintenance.' in page.locator('#maintenance-progress').inner_text()
    assert 'Last run used: history 90 days' in page.locator('#maintenance-progress').inner_text()
    assert 'History metadata:' in page.locator('#maintenance-progress').inner_text()
    assert page.evaluate('document.documentElement.scrollWidth<=innerWidth')

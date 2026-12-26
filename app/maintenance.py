@@ -553,12 +553,13 @@ class Maintenance:
                 activity(self.db,'pruning backups')
                 prune_backups(self.db,directory,settings['maintenance_backup_keep'],settings['maintenance_backup_days'])
             output['backup_skipped'] = True
+            output['check_skipped'] = True
         if action in ("maintenance","backup"):
             self.last_backup = backup(self.db,settings["maintenance_backup_keep"],
                                       seconds=settings['maintenance_backup_seconds'],days=settings['maintenance_backup_days'])
             self.db.set_setting("maintenance_last_backup",self.last_backup)
             output["backup"] = self.last_backup
-        if action in ("maintenance","force-maintenance","check","deep-check"):
+        if action in ("maintenance","check","deep-check"):
             activity(self.db,'full integrity check' if action=='deep-check' else 'quick integrity check')
             if self.db.path == ":memory:":
                 with connection(self.db) as conn:
