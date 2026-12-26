@@ -172,6 +172,34 @@ def test_backup_preflight_does_not_count_history(db):
     assert measured.call_args.kwargs=={'detailed':False}
 
 
+def test_reported_disk_space_can_fit_snapshot_and_reserve(db):
+    from types import SimpleNamespace
+    info=maintenance.storage(db,detailed=False)
+    info.update(logical_bytes=862343168,free_disk_bytes=1639718912,wal_bytes=71716872)
+    with patch('app.maintenance.storage',return_value=info), patch('app.maintenance.shutil.disk_usage',return_value=SimpleNamespace(free=1639718912)):
+        assert maintenance.backup(db,7)['status']=='verified'
+
+
+def test_preflight_preserves_wal_reserve_and_reports_required_space(db):
+    good=maintenance.backup(db,7)
+    info=maintenance.storage(db,detailed=False)
+    info.update(logical_bytes=862343168,wal_bytes=400000000,free_disk_bytes=1262343167)
+    with patch('app.maintenance.storage',return_value=info):
+        with pytest.raises(RuntimeError,match='need 1262343168 bytes'):maintenance.backup(db,7)
+    assert Path(good['path']).exists()
+
+
+def test_disk_space_drop_during_copy_cleans_partial_and_keeps_last_good(db):
+    from types import SimpleNamespace
+    good=maintenance.backup(db,1)
+    info=maintenance.storage(db,detailed=False)
+    info['free_disk_bytes']=10**10
+    with patch('app.maintenance.storage',return_value=info), patch('app.maintenance.shutil.disk_usage',return_value=SimpleNamespace(free=1)):
+        with pytest.raises(RuntimeError,match='preserve disk space'):maintenance.backup(db,1)
+    assert Path(good['path']).exists()
+    assert not list(Path(db.path+'.backups').glob('*.partial*'))
+
+
 def test_status_cache_serializes_concurrent_scans_and_refreshes_after_work(db):
     manager=maintenance.Maintenance(db)
     with patch('app.maintenance.storage',wraps=maintenance.storage) as measured:

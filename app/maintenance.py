@@ -23,6 +23,7 @@ QUERY_SECONDS = 0.25
 CLEAN_SECONDS = 10.0
 BACKUP_SECONDS = 600.0
 STORAGE_CACHE_SECONDS = 60.0
+BACKUP_RESERVE_BYTES = 256 * 1024 * 1024
 BATCH_SIZE = 50
 BATCHES = 100
 
@@ -119,17 +120,29 @@ def backup(db, keep, *, seconds=None, days=30):
     directory = source.parent / (source.name+".backups")
     directory.mkdir(mode=0o700, exist_ok=True)
     info = storage(db, detailed=False)
-    if info["free_disk_bytes"] < info["logical_bytes"]*2 + 1024*1024:
-        raise RuntimeError("Insufficient disk space for a verified database backup")
+    reserve = max(BACKUP_RESERVE_BYTES, info['wal_bytes'])
+    required = info['logical_bytes'] + reserve
+    if info["free_disk_bytes"] < required:
+        raise RuntimeError(f"Insufficient disk space for a verified database backup: need {required} bytes "
+                           f"(snapshot plus {reserve} bytes reserve), available {info['free_disk_bytes']} bytes")
     target = directory / ("noticeecho-"+datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")+"-"+uuid.uuid4().hex[:8]+".db")
     temporary = target.with_suffix(".partial")
     started = time.monotonic()
     allowance = BACKUP_SECONDS if seconds is None else seconds
+    last_space_check = None
     def progress(status, remaining, total):
+        nonlocal last_space_check
+        now = time.monotonic()
         db.maintenance_activity = dict(stage='backup', remaining_pages=remaining, total_pages=total,
                                        elapsed_seconds=round(time.monotonic()-started, 3), budget_seconds=allowance)
         if time.monotonic()-started >= allowance:
             raise TimeoutError(f'Database backup exceeded its {allowance:g}-second time budget; increase Backup time limit or check storage performance')
+        if last_space_check is None or now-last_space_check >= 1 or remaining == 0:
+            available = shutil.disk_usage(directory).free
+            if available < reserve:
+                raise RuntimeError(f'Backup stopped to preserve disk space: available {available} bytes, '
+                                   f'reserve {reserve} bytes; previous verified backups retained')
+            last_space_check = now
     try:
         with connection(db) as src, closing(sqlite3.connect(temporary)) as dest:
             src.backup(dest, pages=256, sleep=0.01, progress=progress)

@@ -61,3 +61,11 @@ Old closed-episode BOM scope records remain eligible for their existing retentio
 Audit log: `/tmp/noticeecho-storage-audit-final.log`. Detailed audit: `/tmp/noticeecho-storage-audit-3yux0vl0/audit.json`.
 
 The running installation was not restarted, migrated or purged. Deployment and the next successful maintenance run are required to apply these changes there. Space released by metadata reduction/deletion becomes reusable inside SQLite; reducing the physical file requires the documented offline compaction procedure.
+
+## Follow-up: backup space preflight
+
+The affected installation subsequently reported an 862,343,168-byte database and 1,639,718,912 bytes free. The old two-copy preflight rejected this despite room for one snapshot and a reserve. The revised requirement is **1,130,778,624 bytes** for those figures: one logical database plus 256 MiB. A larger existing WAL raises the reserve. Live free-space checks stop copying before consuming the reserve, and failed copies retain old backups and remove partial files.
+
+Regression tests exercise the reported capacity, a larger-WAL reserve, insufficient preflight space and a free-space drop during copying. This change does not bypass backup verification, change retention or perform a purge on the affected installation.
+
+Follow-up validation: **all 1,347 tests passed** (exit code 0), using locally cached test dependencies after package-index access stalled. Log: `/tmp/noticeecho-backup-space-cached-suite.log`. Changed Python syntax and `git diff --check` also passed.
